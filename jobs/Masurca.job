@@ -12,6 +12,8 @@ set -euo pipefail
 export LC_ALL=C
 shopt -s nullglob
 
+mkdir -p images/
+apptainer pull  images/Masurca.sif oras://docker.io/saphire035/snp_analysis:masurca-latest
 die() {
     printf '[ERROR] %s\n' "$*" >&2
     exit 1
