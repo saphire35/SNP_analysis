@@ -1,0 +1,333 @@
+#!/bin/bash
+#SBATCH --job-name=masurca-submit
+#SBATCH --time=00:10:00
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=1
+#SBATCH --mem=512M
+#SBATCH --partition=bio
+#SBATCH --output=slurm-%j.out
+#SBATCH --open-mode=append
+
+set -euo pipefail
+
+export LC_ALL=C
+shopt -s nullglob
+
+die() {
+    printf '[ERROR] %s\n' "$*" >&2
+    exit 1
+}
+
+valid_fastq() {
+    [[ -f "$1" && -r "$1" && -s "$1" ]]
+}
+
+BASE_DIR="${SLURM_SUBMIT_DIR:-$PWD}"
+IMAGE="$BASE_DIR/images/Masurca.sif"
+JOB_SCRIPT="$BASE_DIR/jobs/Masurca_no_dupl2.job"
+
+cd "$BASE_DIR"
+
+[[ -r "$IMAGE" ]] ||
+    die "Apptainer image is missing or unreadable: $IMAGE"
+
+
+# ============================================================
+# SUBMISSION MODE
+# ============================================================
+
+if [[ "${1:-}" != --worker ]]; then
+
+    (( $# >= 3 )) ||
+        die "Usage: sbatch jobs/Masurca_no_dupl2.job YEAR [YEAR ...] ILLUMINA_DIR ONT_DIR"
+
+    illumina_dir="${@: -2:1}"
+    ont_dir="${@: -1}"
+    years=("${@:1:$#-2}")
+
+    illumina_dir=$(cd -- "$illumina_dir" && pwd -P) ||
+        die "Cannot open the Illumina directory."
+
+    ont_dir=$(cd -- "$ont_dir" && pwd -P) ||
+        die "Cannot open the ONT directory."
+
+    [[ -r "$JOB_SCRIPT" ]] ||
+        die "Cannot read the worker script: $JOB_SCRIPT"
+
+    declare -A requested_years=()
+    declare -A seen_samples=()
+
+    rows=()
+
+    # --------------------------------------------------------
+    # Validate requested years
+    # --------------------------------------------------------
+
+    for year in "${years[@]}"; do
+
+        [[ "$year" =~ ^([0-9]{4}|ln)$ ]] ||
+            die "Invalid year: $year"
+
+        if [[ -n "${requested_years[$year]:-}" ]]; then
+            die "Year supplied more than once: $year"
+        fi
+
+        requested_years["$year"]=1
+
+    done
+
+    # --------------------------------------------------------
+    # Detect combined Illumina files
+    # --------------------------------------------------------
+    #
+    # Expected naming convention:
+    #
+    # Illumina R1 : SAMPLE_1.fastq
+    # Illumina R2 : SAMPLE_2.fastq
+    # ONT         : SAMPLE.fastq
+    #
+    # --------------------------------------------------------
+
+    illumina_pattern='^((IHEM|MUCL)_[0-9]+)_([[:alpha:]]*([0-9]{4})|ln)_1\.fastq$'
+
+    r1_files=("$illumina_dir"/*_1.fastq)
+
+    (( ${#r1_files[@]} > 0 )) ||
+        die "No Illumina R1 files found in $illumina_dir"
+
+    printf '[INFO] Illumina directory: %s\n' "$illumina_dir"
+    printf '[INFO] ONT directory:      %s\n' "$ont_dir"
+    printf '[INFO] R1 files detected:  %d\n\n' "${#r1_files[@]}"
+
+    # --------------------------------------------------------
+    # Identify complete sample sets
+    # --------------------------------------------------------
+
+    for year in "${years[@]}"; do
+
+        printf '[INFO] Year %s\n' "$year"
+
+        previous_count=${#rows[@]}
+
+        for r1 in "${r1_files[@]}"; do
+
+            name="${r1##*/}"
+
+            # Extract strain, label and year
+            if [[ ! "$name" =~ $illumina_pattern ]]; then
+                continue
+            fi
+
+            strain="${BASH_REMATCH[1]}"
+            label="${BASH_REMATCH[3]}"
+            file_year="${BASH_REMATCH[4]:-${BASH_REMATCH[3]}}"
+
+            # Select requested year
+            [[ "$file_year" == "$year" ]] || continue
+
+            sample="${strain}_${label}"
+
+            # Expected R2 and ONT paths
+            r2="${illumina_dir}/${sample}_2.fastq"
+            ont="${ont_dir}/${sample}.fastq"
+
+            # Check Illumina files
+            if ! valid_fastq "$r1" || ! valid_fastq "$r2"; then
+
+                printf '[WARN] Skipping %s: R1 or R2 is missing, unreadable, or empty.\n' \
+                    "$sample" >&2
+
+                continue
+
+            fi
+
+            # Check ONT file
+            if ! valid_fastq "$ont"; then
+
+                printf '[WARN] Skipping %s: ONT file is missing, unreadable, or empty: %s\n' \
+                    "$sample" "$ont" >&2
+
+                continue
+
+            fi
+
+            # Prevent duplicate sample entries
+            [[ -z "${seen_samples[$sample]:-}" ]] ||
+                die "Multiple complete Illumina pairs match $sample."
+
+            seen_samples["$sample"]=1
+
+            # Display detected files
+            printf '  Sample %s\n' "$sample"
+            printf '  R1     %s\n' "${r1##*/}"
+            printf '  R2     %s\n' "${r2##*/}"
+            printf '  ONT    %s\n\n' "${ont##*/}"
+
+            # Add sample to manifest
+            printf -v row '%s\t%s\t%s\t%s' \
+                "$sample" "$r1" "$r2" "$ont"
+
+            rows+=("$row")
+
+        done
+
+        printf '[INFO] %s: %d complete sets\n\n' \
+            "$year" "$((${#rows[@]} - previous_count))"
+
+    done
+
+    # --------------------------------------------------------
+    # Generate manifest
+    # --------------------------------------------------------
+
+    count=${#rows[@]}
+
+    (( count > 0 )) ||
+        die "No complete R1 + R2 + ONT sets found."
+
+    manifest=$(mktemp "$BASE_DIR/masurca-${SLURM_JOB_ID:-manual}.XXXXXX.tsv")
+
+    printf '%s\n' "${rows[@]}" > "$manifest"
+
+    array_range="0-$((count - 1))"
+
+    # --------------------------------------------------------
+    # Submit Slurm worker array
+    # --------------------------------------------------------
+
+    if ! worker_job_id=$(sbatch --parsable \
+        --job-name=masurca \
+        --time=14-15:30:00 \
+        --cpus-per-task=10 \
+        --mem=26250M \
+        --array="$array_range" \
+        --output='slurm-%A_%a.out' \
+        "$JOB_SCRIPT" --worker "$manifest"); then
+
+        die "Could not submit the worker array. Manifest: $manifest"
+
+    fi
+
+    printf '[INFO] Submitted worker job %s with array %s (%d tasks).\n' \
+        "$worker_job_id" "$array_range" "$count"
+
+    printf '[INFO] Manifest: %s\n' "$manifest"
+
+    exit 0
+
+fi
+
+
+# ============================================================
+# WORKER MODE
+# ============================================================
+
+(( $# == 2 )) ||
+    die "Worker requires a manifest."
+
+manifest="$2"
+
+task_id="${SLURM_ARRAY_TASK_ID:?Worker must run as a Slurm array task}"
+threads="${SLURM_CPUS_PER_TASK:?Slurm CPU allocation is missing}"
+
+[[ -r "$manifest" ]] ||
+    die "Cannot read manifest: $manifest"
+
+mapfile -t rows < "$manifest"
+
+(( task_id < ${#rows[@]} )) ||
+    die "No manifest entry for task $task_id."
+
+# ------------------------------------------------------------
+# Read sample information
+# ------------------------------------------------------------
+
+IFS=$'\t' read -r sample r1 r2 ont <<< "${rows[$task_id]}"
+
+for input in "$r1" "$r2" "$ont"; do
+
+    valid_fastq "$input" ||
+        die "FASTQ is missing, unreadable, or empty: $input"
+
+done
+
+# ------------------------------------------------------------
+# Create output directory
+# ------------------------------------------------------------
+
+outdir="output_masurca_${sample}"
+workdir="$BASE_DIR/$outdir"
+
+mkdir -- "$workdir" ||
+    die "Cannot create output directory: $workdir"
+
+printf 'Sample: %s\n' "$sample"
+printf 'R1:     %s\n' "$r1"
+printf 'R2:     %s\n' "$r2"
+printf 'ONT:    %s\n' "$ont"
+printf 'CPUs:   %s\n' "$threads"
+printf 'Output: %s\n\n' "$workdir"
+
+# ------------------------------------------------------------
+# Configure Apptainer container
+# ------------------------------------------------------------
+
+export APPTAINERENV_PATH="/data/bin:/opt/MaSuRCA-4.1.2/bin:/opt/MaSuRCA-4.1.2/CA8/Linux-amd64/bin:$PATH"
+
+unset -f which 2>/dev/null || true
+unalias which 2>/dev/null || true
+
+container=(
+    apptainer exec
+    -B "$BASE_DIR:/mnt"
+    -B "$(dirname -- "$r1"):/illumina_reads:ro"
+    -B "$(dirname -- "$ont"):/ont_reads:ro"
+    --pwd "/mnt/$outdir"
+    "$IMAGE"
+)
+
+container_r1="/illumina_reads/${r1##*/}"
+container_r2="/illumina_reads/${r2##*/}"
+container_ont="/ont_reads/${ont##*/}"
+
+# ------------------------------------------------------------
+# Run MaSuRCA assembly
+# ------------------------------------------------------------
+
+printf '[INFO] Starting MaSuRCA for %s\n' "$sample"
+
+"${container[@]}" masurca \
+    -t "$threads" \
+    -i "$container_r1,$container_r2" \
+    -r "$container_ont"
+
+# ------------------------------------------------------------
+# Identify resulting assembly
+# ------------------------------------------------------------
+
+cd "$workdir"
+
+assemblies=(CA.mr*/primary.genome.scf.fasta)
+
+(( ${#assemblies[@]} == 1 )) ||
+    die "Expected one assembly in $workdir, found ${#assemblies[@]}."
+
+assembly="${assemblies[0]}"
+
+[[ -s "$assembly" ]] ||
+    die "Assembly is empty: $workdir/$assembly"
+
+# ------------------------------------------------------------
+# Run POLCA polishing
+# ------------------------------------------------------------
+
+printf '[INFO] Polishing %s for %s\n' "$assembly" "$sample"
+
+"${container[@]}" polca.sh \
+    -a "/mnt/$outdir/$assembly" \
+    -r "$container_r1 $container_r2" \
+    -t "$threads" \
+    -m 2G
+
+printf '[INFO] Polishing completed for %s in %s\n' \
+    "$sample" "$workdir"
